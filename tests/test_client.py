@@ -798,3 +798,95 @@ async def test_reconnecting_immediate_connect_and_restart_no_crosstalk():
     assert transport.connect_calls == 2
 
     await client.close_async()
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_repeated_cancel_still_closes_transport():
+    """Repeated cancellation (e.g. anyio cancel scopes) still closes the transport."""
+    connect_started = asyncio.Event()
+    finish_connect = asyncio.Event()
+    closed = asyncio.Event()
+
+    class HalfOpenTransport(_DummyAsyncTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.half_open = False
+
+        async def connect(self) -> None:
+            self.connect_calls += 1
+            self.half_open = True
+            connect_started.set()
+            try:
+                await finish_connect.wait()
+            except asyncio.CancelledError:
+                # Yield once during inner cancel handling before exiting.
+                await asyncio.sleep(0)
+                raise
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            self.half_open = False
+            closed.set()
+
+    transport = HalfOpenTransport()
+    client = Client(transport=transport)
+    connect_outer = asyncio.create_task(client.connect_async(reconnecting=True))
+
+    await asyncio.wait_for(connect_started.wait(), timeout=2)
+    # First cancel enters start_connecting_task's except CancelledError handler;
+    # second cancel interrupts the await on cleanup while stop_connecting_task yields.
+    connect_outer.cancel()
+    await asyncio.sleep(0)
+    connect_outer.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(connect_outer, timeout=2)
+
+    await asyncio.wait_for(closed.wait(), timeout=2)
+    assert not transport.half_open
+    assert transport.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_restart_while_stop_in_flight_ends_old_task():
+    """Restarting while stop_connecting_task waits does not re-arm the old task."""
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    class SwallowCancelOnceTransport(_DummyAsyncTransport):
+        async def connect(self) -> None:
+            self.connect_calls += 1
+            if self.connect_calls == 1:
+                first_started.set()
+                try:
+                    await release_first.wait()
+                except asyncio.CancelledError:
+                    # Simulate Python < 3.12 wait_for losing cancellation on completion.
+                    return
+
+    transport = SwallowCancelOnceTransport()
+    client = Client(transport=transport)
+    session = ReconnectingAsyncClientSession(client=client, retry_connect=False)
+
+    first_outer = asyncio.create_task(session.start_connecting_task())
+    await asyncio.wait_for(first_started.wait(), timeout=2)
+    old_task = session._connect_task
+    assert old_task is not None
+
+    stop_task = asyncio.create_task(session.stop_connecting_task())
+    await asyncio.sleep(0)
+
+    # Restart while stop_task is still waiting for old_task to finish.
+    await asyncio.wait_for(session.start_connecting_task(), timeout=2)
+    new_task = session._connect_task
+    assert new_task is not None and new_task is not old_task
+
+    release_first.set()
+    await asyncio.wait_for(stop_task, timeout=2)
+    assert old_task.done()
+    assert not new_task.done()
+
+    with pytest.raises(TransportClosed):
+        await asyncio.wait_for(first_outer, timeout=2)
+
+    await session.close()

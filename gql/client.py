@@ -1982,7 +1982,6 @@ class ReconnectingAsyncClientSession(AsyncClientSession):
         """
         self.client = client
         self._connect_task: Optional[asyncio.Task[Any]] = None
-        self._stop_requested = False
 
         self._reconnect_request_event = asyncio.Event()
         self._connected_event = asyncio.Event()
@@ -2025,14 +2024,15 @@ class ReconnectingAsyncClientSession(AsyncClientSession):
         """Connect to the transport.
 
         On Python < 3.12, asyncio.wait_for can lose a cancellation if the
-        connection fails or succeeds at the same time. If stop_connecting_task
-        was called, raise CancelledError anyway to stop the connection loop,
-        as it is not retried.
+        connection fails or succeeds at the same time. If this task is no
+        longer the active connect task (e.g. stop_connecting_task was called),
+        raise CancelledError anyway to stop the connection loop, as it is not
+        retried.
         """
         try:
             await self.transport.connect()
         finally:
-            if self._stop_requested:
+            if self._connect_task is not asyncio.current_task():
                 raise asyncio.CancelledError()
 
     async def _connection_loop(self) -> NoReturn:
@@ -2059,6 +2059,14 @@ class ReconnectingAsyncClientSession(AsyncClientSession):
             connected_event.clear()
             await self.transport.close()
 
+    async def _cleanup_connect_cancel(self, connect_task: asyncio.Task[Any]) -> None:
+        try:
+            if self._connect_task is connect_task:
+                await self.stop_connecting_task()
+        finally:
+            if self._connect_task is None:
+                await self.transport.close()
+
     async def start_connecting_task(self) -> None:
         """Start the task responsible to restart the connection
         of the transport when requested by an event.
@@ -2066,7 +2074,6 @@ class ReconnectingAsyncClientSession(AsyncClientSession):
         if self._connect_task:
             log.warning("connect task already started!")
         else:
-            self._stop_requested = False
             connected_event = asyncio.Event()
             self._connected_event = connected_event
             connect_task = asyncio.ensure_future(self._connection_loop())
@@ -2079,8 +2086,10 @@ class ReconnectingAsyncClientSession(AsyncClientSession):
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             except asyncio.CancelledError:
-                await self.stop_connecting_task()
-                await self.transport.close()
+                cleanup_task = asyncio.ensure_future(
+                    self._cleanup_connect_cancel(connect_task)
+                )
+                await asyncio.shield(cleanup_task)
                 raise
             finally:
                 connected_wait.cancel()
@@ -2101,7 +2110,6 @@ class ReconnectingAsyncClientSession(AsyncClientSession):
         if self._connect_task is not None:
             connect_task = self._connect_task
             self._connect_task = None
-            self._stop_requested = True
             connect_task.cancel()
             await asyncio.wait({connect_task})
             if not connect_task.cancelled():
